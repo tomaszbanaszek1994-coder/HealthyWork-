@@ -1,0 +1,410 @@
+"""
+HealthyWork - przypomnienie o przerwach i ćwiczeniach
+
+Funkcje:
+- Ustawienie czasu sesji (w minutach).
+- Start / Pauza / Reset timera.
+- Powiadomienie o przerwie (okno + dźwięk).
+- Automatyczne powtarzanie (auto-repeat).
+- Edytowalna lista krótkich ćwiczeń (użytkownik może dodać własne).
+- Historia przerw zapisywana do pliku CSV (domyślnie "break_history.csv").
+- Zapis i wczytanie ustawień (plik "settings.json").
+- Podgląd historii w nowym oknie.
+
+Autor: Tomasz Banaszek
+"""
+
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+import time
+import json
+import csv
+import os
+import sys
+from datetime import datetime
+
+# sprawdzamy czy jest pandas, żeby pokazać ładną tabelę
+try:
+    import pandas as pd
+    PANDAS_AVAILABLE = True
+except Exception:
+    PANDAS_AVAILABLE = False
+
+# windows dźwięki
+if sys.platform.startswith("win"):
+    try:
+        import winsound
+        WINSOUND_AVAILABLE = True
+    except Exception:
+        WINSOUND_AVAILABLE = False
+else:
+    WINSOUND_AVAILABLE = False
+
+SETTINGS_FILE = "healthywork_settings.json"
+HISTORY_FILE = "break_history.csv"
+
+DEFAULT_EXERCISES = [
+    "Obróć głową w lewo i w prawo (10x)",
+    "Przeciągnij ramiona w górę (3x)",
+    "Rozciągnij plecy - pochyl się do przodu (15s)",
+    "Wstań i zrób 10 kroków",
+    "Nawodnij się - wypij łyk wody"
+]
+
+
+class HealthyWorkApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("HealthyWork — przypomnienie o przerwie")
+        self.root.geometry("520x520")
+        self.root.resizable(False, False)
+
+        self.running = False
+        self.start_time = None
+        self.paused_seconds = 0
+        self.current_interval = 45 * 60
+        self.auto_repeat = tk.BooleanVar(value=True)
+        self.sound_on = tk.BooleanVar(value=True)
+
+        self.settings = self.load_settings()
+        interval_min = self.settings.get("interval_minutes", 45)
+        self.current_interval = int(interval_min) * 60
+        self.auto_repeat.set(self.settings.get("auto_repeat", True))
+        self.sound_on.set(self.settings.get("sound_on", True))
+        exercises = self.settings.get("exercises", DEFAULT_EXERCISES)
+
+        # Ustawienia
+        top_frame = ttk.Frame(root, padding=12)
+        top_frame.pack(fill=tk.X)
+
+        ttk.Label(top_frame, text="Ustaw czas do przerwy (minuty):").grid(row=0, column=0, sticky=tk.W)
+        self.interval_var = tk.IntVar(value=int(interval_min))
+        self.interval_spin = ttk.Spinbox(top_frame, from_=5, to=180, increment=1, textvariable=self.interval_var, width=6)
+        self.interval_spin.grid(row=0, column=1, sticky=tk.W, padx=(8, 0))
+
+        ttk.Checkbutton(top_frame, text="Auto-repeat (po przerwie zaczyna ponownie)", variable=self.auto_repeat).grid(row=1, column=0, columnspan=2, sticky=tk.W, pady=(6, 0))
+        ttk.Checkbutton(top_frame, text="Dźwięk przypomnienia", variable=self.sound_on).grid(row=2, column=0, columnspan=2, sticky=tk.W)
+
+        # Timer
+        timer_frame = ttk.Frame(root, padding=(12, 6))
+        timer_frame.pack(fill=tk.X)
+        ttk.Label(timer_frame, text="Timer sesji:", font=("Arial", 11)).pack(anchor=tk.W)
+        self.timer_label = ttk.Label(timer_frame, text=self.format_time(self.current_interval), font=("Arial", 28))
+        self.timer_label.pack()
+
+        # Kontrola
+        control_frame = ttk.Frame(root, padding=(12, 6))
+        control_frame.pack(fill=tk.X)
+        self.start_button = ttk.Button(control_frame, text="Start", command=self.start)
+        self.start_button.grid(row=0, column=0, padx=(0, 10))
+        self.pause_button = ttk.Button(control_frame, text="Pauza", command=self.pause, state=tk.DISABLED)
+        self.pause_button.grid(row=0, column=1, padx=(0, 10))
+        self.reset_button = ttk.Button(control_frame, text="Reset", command=self.reset)
+        self.reset_button.grid(row=0, column=2, padx=(0, 10))
+
+        # Opcje
+        options_frame = ttk.Frame(root, padding=(12, 6))
+        options_frame.pack(fill=tk.BOTH, expand=False)
+        ttk.Button(options_frame, text="Podgląd ćwiczeń / Edytuj", command=self.open_exercises_editor).grid(row=0, column=0, pady=(6, 0), sticky=tk.W)
+        ttk.Button(options_frame, text="Pokaż historię przerw", command=self.show_history).grid(row=0, column=1, pady=(6, 0), sticky=tk.W, padx=(8, 0))
+        ttk.Button(options_frame, text="Eksportuj historię (CSV)", command=self.export_history).grid(row=0, column=2, pady=(6, 0), sticky=tk.W, padx=(8, 0))
+
+        # Status
+        info_frame = ttk.Frame(root, padding=(12, 6))
+        info_frame.pack(fill=tk.X)
+        self.info_label = ttk.Label(info_frame, text="Status: gotowy", font=("Arial", 10))
+        self.info_label.pack(anchor=tk.W)
+
+        self.exercises = exercises[:]
+        self._after_id = None
+
+        self.ensure_history_file()
+        self.save_settings()
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    @staticmethod
+    def format_time(total_seconds):
+        min_ = total_seconds // 60
+        sec_ = total_seconds % 60
+        return f"{int(min_):02d}:{int(sec_):02d}"
+
+    def load_settings(self):
+        if os.path.exists(SETTINGS_FILE):
+            try:
+                with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                return {}
+        return {}
+
+    def save_settings(self):
+        data = {
+            "interval_minutes": int(self.interval_var.get()),
+            "auto_repeat": bool(self.auto_repeat.get()),
+            "sound_on": bool(self.sound_on.get()),
+            "exercises": self.exercises
+        }
+        try:
+            with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print("Błąd zapisu ustawień:", e)
+
+    def ensure_history_file(self):
+        if not os.path.exists(HISTORY_FILE):
+            try:
+                with open(HISTORY_FILE, "w", newline="", encoding="utf-8") as csvfile:
+                    writer = csv.writer(csvfile)
+                    writer.writerow(["Data", "Godzina", "Czas do przerwy", "Uwagi"])
+            except Exception as e:
+                print("Błąd tworzenia pliku historii:", e)
+
+    def append_history(self, interval_minutes, note=""):
+        try:
+            with open(HISTORY_FILE, "a", newline="", encoding="utf-8") as csvfile:
+                writer = csv.writer(csvfile)
+                writer.writerow([datetime.now().isoformat(sep=" ", timespec="seconds"), interval_minutes, note])
+        except Exception as e:
+            print("Błąd zapisu historii:", e)
+
+    def start(self):
+        if not self.running:
+            try:
+                minutes = int(self.interval_var.get())
+                if minutes <= 0:
+                    raise ValueError
+            except Exception:
+                messagebox.showwarning("Błąd", "Podaj poprawną liczbę minut.")
+                return
+
+            self.current_interval = minutes * 60
+            self.save_settings()
+            if self.start_time is None:
+                self.start_time = time.time()
+                self.paused_seconds = 0
+            else:
+                self.start_time = time.time() - self.paused_seconds
+
+            self.running = True
+            self.start_button.config(state=tk.DISABLED)
+            self.pause_button.config(state=tk.NORMAL, text="Pauza", command=self.pause)
+            self.info_label.config(text="Status: praca...")
+            self._schedule_tick()
+
+    def pause(self):
+        if self.running:
+            self.running = False
+            self.pause_button.config(text="Wznów", command=self.resume)
+            self.start_button.config(state=tk.NORMAL)
+            self.paused_seconds = time.time() - self.start_time
+            self.info_label.config(text="Status: wstrzymano")
+            if self._after_id:
+                self.root.after_cancel(self._after_id)
+                self._after_id = None
+
+    def resume(self):
+        if not self.running:
+            if self.start_time is None:
+                self.start()
+                return
+            self.start_time = time.time() - self.paused_seconds
+            self.running = True
+            self.pause_button.config(text="Pauza", command=self.pause)
+            self.start_button.config(state=tk.DISABLED)
+            self.info_label.config(text="Status: praca...")
+            self._schedule_tick()
+
+    def reset(self):
+        if self._after_id:
+            self.root.after_cancel(self._after_id)
+            self._after_id = None
+        self.running = False
+        self.start_time = None
+        self.paused_seconds = 0
+        self.current_interval = int(self.interval_var.get()) * 60
+        self.timer_label.config(text=self.format_time(self.current_interval))
+        self.start_button.config(state=tk.NORMAL)
+        self.pause_button.config(text="Pauza", command=self.pause, state=tk.DISABLED)
+        self.info_label.config(text="Status: zresetowano")
+
+    def _schedule_tick(self):
+        self._after_id = self.root.after(1000, self._tick)
+
+    def _tick(self):
+        if not self.running:
+            return
+        elapsed = int(time.time() - self.start_time)
+        remaining = max(0, self.current_interval - elapsed)
+        self.timer_label.config(text=self.format_time(remaining))
+        self.info_label.config(text=f"Status: praca — odliczanie do przerwy: {self.format_time(remaining)}")
+        if remaining <= 0:
+            self.running = False
+            self.start_time = None
+            self.paused_seconds = 0
+            self.pause_button.config(state=tk.DISABLED)
+            self.start_button.config(state=tk.NORMAL)
+            self.on_break()
+        else:
+            self._schedule_tick()
+
+    def on_break(self):
+        note = "Przerwa"
+        try:
+            self.append_history(interval_minutes=int(self.interval_var.get()), note=note)
+        except Exception as e:
+            print("Błąd podczas zapisu historii:", e)
+
+        if self.sound_on.get():
+            self.play_sound()
+
+        self.show_break_window()
+
+        if self.auto_repeat.get():
+            self.current_interval = int(self.interval_var.get()) * 60
+            self.start()
+        else:
+            self.info_label.config(text="Status: przerwa — zaczekaj lub wznów ręcznie")
+
+    def play_sound(self):
+        try:
+            if WINSOUND_AVAILABLE:
+                winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+            else:
+                self.root.bell()
+        except Exception:
+            pass
+
+    def show_break_window(self):
+        win = tk.Toplevel(self.root)
+        win.title("Czas na przerwę!")
+        win.geometry("420x360")
+        win.transient(self.root)
+        win.grab_set()
+
+        ttk.Label(win, text="Czas na przerwę! Zrób kilka prostych ćwiczeń:", font=("Arial", 12, "bold")).pack(pady=(10, 6))
+        frame = ttk.Frame(win, padding=8)
+        frame.pack(fill=tk.BOTH, expand=True)
+
+        text = tk.Text(frame, wrap=tk.WORD, height=12)
+        text.pack(fill=tk.BOTH, expand=True)
+        text.configure(state=tk.NORMAL)
+        text.delete("1.0", tk.END)
+        for i, ex in enumerate(self.exercises, start=1):
+            text.insert(tk.END, f"{i}. {ex}\n")
+        text.configure(state=tk.DISABLED)
+
+        btn_frame = ttk.Frame(win, padding=8)
+        btn_frame.pack(fill=tk.X)
+
+        def done_and_close():
+            self.append_history(interval_minutes=int(self.interval_var.get()), note="Przerwa wykonana")
+            win.destroy()
+
+        ttk.Button(btn_frame, text="Zakończ przerwę", command=done_and_close).pack(side=tk.RIGHT, padx=8)
+
+    # --- Edytor ćwiczeń z grid() ---
+    def open_exercises_editor(self):
+        win = tk.Toplevel(self.root)
+        win.title("Edytor ćwiczeń")
+        win.geometry("480x420")
+        win.transient(self.root)
+        win.grab_set()
+
+        label = ttk.Label(win, text="Wprowadź listę ćwiczeń (po jednym wierszu):", font=("Arial", 11))
+        label.grid(row=0, column=0, sticky="w", padx=8, pady=(8, 4))
+
+        text = tk.Text(win, wrap=tk.WORD)
+        text.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 8))
+        for ex in self.exercises:
+            text.insert(tk.END, ex + "\n")
+
+        btn_frame = ttk.Frame(win)
+        btn_frame.grid(row=2, column=0, sticky="ew", padx=8, pady=8)
+
+        def save_exercises():
+            lines = [line.strip() for line in text.get("1.0", tk.END).splitlines() if line.strip()]
+            if not lines:
+                if not messagebox.askyesno("Uwaga", "Lista ćwiczeń jest pusta. Czy na pewno chcesz zapisać pustą listę?"):
+                    return
+            self.exercises = lines
+            self.save_settings()
+            messagebox.showinfo("Zapisano", "Lista ćwiczeń została zapisana.")
+            win.destroy()
+
+        ttk.Button(btn_frame, text="Zapisz", command=save_exercises).pack(side=tk.RIGHT, padx=6)
+        ttk.Button(btn_frame, text="Anuluj", command=win.destroy).pack(side=tk.RIGHT)
+
+        win.grid_rowconfigure(1, weight=1)
+        win.grid_columnconfigure(0, weight=1)
+
+    # Historia i eksport
+    def show_history(self):
+        if not os.path.exists(HISTORY_FILE):
+            messagebox.showinfo("Historia", "Brak zapisanej historii przerw.")
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title("Historia przerw")
+        win.geometry("640x420")
+        win.transient(self.root)
+        win.grab_set()
+
+        if PANDAS_AVAILABLE:
+            try:
+                df = pd.read_csv(HISTORY_FILE)
+                text = tk.Text(win, wrap=tk.NONE)
+                text.pack(fill=tk.BOTH, expand=True)
+                text.insert("1.0", df.to_string(index=False))
+            except Exception as e:
+                text = tk.Text(win, wrap=tk.NONE)
+                text.pack(fill=tk.BOTH, expand=True)
+                text.insert("1.0", f"Nie udało się otworzyć historii via pandas: {e}\n\nWyświetlam surowy plik:\n")
+                with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+                    text.insert(tk.END, f.read())
+        else:
+            text = tk.Text(win, wrap=tk.NONE)
+            text.pack(fill=tk.BOTH, expand=True)
+            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+                text.insert("1.0", f.read())
+
+        btn_frame = ttk.Frame(win)
+        btn_frame.pack(fill=tk.X, pady=6)
+
+        def save_as():
+            path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV files", "*.csv")])
+            if path:
+                try:
+                    with open(HISTORY_FILE, "r", encoding="utf-8") as src, open(path, "w", encoding="utf-8") as dst:
+                        dst.write(src.read())
+                    messagebox.showinfo("Eksport", f"Historia wyeksportowana do:\n{path}")
+                except Exception as e:
+                    messagebox.showerror("Błąd", f"Nie udało się wyeksportować: {e}")
+
+        ttk.Button(btn_frame, text="Eksportuj...", command=save_as).pack(side=tk.RIGHT, padx=8)
+        ttk.Button(btn_frame, text="Zamknij", command=win.destroy).pack(side=tk.RIGHT)
+
+    def export_history(self):
+        if not os.path.exists(HISTORY_FILE):
+            messagebox.showinfo("Eksport", "Brak historii do wyeksportowania.")
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV files", "*.csv")])
+        if path:
+            try:
+                with open(HISTORY_FILE, "r", encoding="utf-8") as src, open(path, "w", encoding="utf-8") as dst:
+                    dst.write(src.read())
+                messagebox.showinfo("Eksport", f"Historia wyeksportowana do:\n{path}")
+            except Exception as e:
+                messagebox.showerror("Błąd", f"Nie udało się wyeksportować: {e}")
+
+    def on_close(self):
+        if self.running:
+            self.paused_seconds = time.time() - self.start_time if self.start_time else 0
+        self.save_settings()
+        self.root.destroy()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = HealthyWorkApp(root)
+    root.mainloop()
+
